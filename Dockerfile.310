@@ -1,0 +1,340 @@
+# syntax=docker/dockerfile:1
+
+# ============================================================
+# Base Image
+# Ubuntu 22.04 + CUDA 12.1.1 + Python 3.10
+# ============================================================
+
+FROM nvidia/cuda:12.1.1-devel-ubuntu22.04
+
+ARG DEBIAN_FRONTEND=noninteractive
+ARG ICEFALL_REF=master
+ARG LHOTSE_REF=v1.33.0
+
+ENV LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    CUDA_MODULE_LOADING=LAZY \
+    ICEFALL_HOME=/opt/icefall \
+    LHOTSE_HOME=/opt/lhotse
+
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+
+
+# ============================================================
+# 1. System Packages + Python 3.10
+# ============================================================
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        bash \
+        ca-certificates \
+        curl \
+        wget \
+        git \
+        git-lfs \
+        build-essential \
+        cmake \
+        ninja-build \
+        pkg-config \
+        ffmpeg \
+        sox \
+        libsox-fmt-all \
+        libsndfile1 \
+        libgl1 \
+        libglib2.0-0 \
+        graphviz \
+        vim \
+        nano \
+        less \
+        tmux \
+        htop \
+        unzip \
+        tar \
+        gzip \
+        libboost-system-dev \
+	libboost-thread-dev \
+	libboost-program-options-dev \
+	libboost-test-dev \
+	libeigen3-dev \
+	zlib1g-dev \
+        libbz2-dev \
+        liblzma-dev \
+        qt5-qmake \
+        qtbase5-dev \
+        python3.10 \
+        python3.10-dev \
+        python3.10-venv \
+        python3-pip \
+    && rm -rf /var/lib/apt/lists/*
+
+
+# ============================================================
+# 2. Python 3.10 Virtual Environment
+# ============================================================
+
+RUN python3.10 -m venv /opt/venv
+
+ENV VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:${PATH}
+
+RUN python -m pip install --upgrade \
+        pip \
+        setuptools \
+        wheel \
+        packaging \
+    && python -m pip install "numpy==1.26.4" \
+    && printf "numpy==1.26.4\n" > /tmp/pip-constraints.txt
+
+# Prevent dependency installation from upgrading NumPy
+ENV PIP_CONSTRAINT=/tmp/pip-constraints.txt
+
+
+# ============================================================
+# 3. PyTorch 2.4.0 + CUDA 12.1
+# ============================================================
+
+RUN python -m pip install \
+    torch==2.4.0 \
+    torchaudio==2.4.0 \
+    --index-url https://download.pytorch.org/whl/cu121
+
+# Verify PyTorch / CUDA / cuDNN
+RUN python - <<'PY'
+import sys
+import torch
+import torchaudio
+
+print("Python:", sys.version)
+print("Executable:", sys.executable)
+print("Torch:", torch.__version__)
+print("Torch CUDA:", torch.version.cuda)
+print("TorchAudio:", torchaudio.__version__)
+print("cuDNN:", torch.backends.cudnn.version())
+
+assert sys.version_info[:2] == (3, 10)
+assert torch.__version__.startswith("2.4.0")
+assert torch.version.cuda == "12.1"
+assert torchaudio.__version__.startswith("2.4.0")
+assert torch.backends.cudnn.version() >= 90000
+
+print("PyTorch environment: OK")
+PY
+
+
+# ============================================================
+# 4. KenLM
+# ============================================================
+
+RUN git clone \
+        --depth 1 \
+        https://github.com/kpu/kenlm.git \
+        /opt/kenlm \
+    && mkdir -p /opt/kenlm/build \
+    && cd /opt/kenlm/build \
+    && cmake .. \
+    && cmake --build . -j"$(nproc)"
+
+ENV PATH=/opt/kenlm/build/bin:${PATH}
+
+
+# ============================================================
+# 5. k2
+# CUDA 12.1 / Torch 2.4.0 / Python 3.10
+# ============================================================
+
+RUN python -m pip install \
+    --no-deps \
+    --only-binary=:all: \
+    "k2==1.24.4.dev20240725+cuda12.1.torch2.4.0" \
+    -f https://k2-fsa.github.io/k2/cuda.html
+
+
+# ============================================================
+# 6. kaldifeat
+# CUDA 12.1 / Torch 2.4.0 / Python 3.10
+# ============================================================
+
+RUN python -m pip install \
+    --no-deps \
+    --only-binary=:all: \
+    "kaldifeat==1.25.4.dev20240725+cuda12.1.torch2.4.0" \
+    -f https://csukuangfj.github.io/kaldifeat/cuda.html
+
+
+# ============================================================
+# 7. Lhotse
+# ============================================================
+
+RUN git clone \
+        --depth 1 \
+        --branch "${LHOTSE_REF}" \
+        https://github.com/lhotse-speech/lhotse.git \
+        /opt/lhotse \
+    && python -m pip install /opt/lhotse
+
+
+# ============================================================
+# 8. Icefall (Original Training Environment)
+# ============================================================
+
+RUN git clone \
+        --depth 1 \
+        --branch "${ICEFALL_REF}" \
+        https://github.com/k2-fsa/icefall.git \
+        /opt/icefall
+
+
+# Exclude packages already installed with fixed versions
+RUN python - <<'PY'
+from pathlib import Path
+import re
+
+source = Path("/opt/icefall/requirements.txt")
+target = Path("/tmp/icefall-requirements.txt")
+
+excluded = re.compile(
+    r"^\s*(torch|torchaudio|torchvision|k2|kaldifeat|lhotse)"
+    r"([<>=!~\s]|$)",
+    re.IGNORECASE,
+)
+
+lines = []
+
+if source.exists():
+    for line in source.read_text().splitlines():
+        if not excluded.match(line):
+            lines.append(line)
+
+target.write_text("\n".join(lines) + "\n")
+PY
+
+RUN python -m pip install \
+    -r /tmp/icefall-requirements.txt
+
+RUN python -m pip install lilcom
+
+
+# ============================================================
+# 9. Additional Training Packages
+# ============================================================
+
+RUN python -m pip install \
+    graphviz \
+    tensorboard \
+    sentencepiece \
+    soundfile \
+    scipy \
+    pandas \
+    pyyaml \
+    tqdm \
+    psutil \
+    rich \
+    librosa \
+    torchinfo \
+    pydub \
+    "transformers==4.36.2" \
+    "kiwipiepy==0.23.0" \
+    "kiwipiepy_model==0.23.0" \
+    "safetensors==0.7.0"
+
+RUN python -m pip install "pyctcdecode==0.5.0"
+
+
+# ============================================================
+# 10. Local Project Sources
+# ============================================================
+
+COPY spacing /opt/spacing
+COPY language /opt/language
+COPY speech.dev /workspace/speech.dev
+COPY src /opt/src
+COPY toss /opt/toss
+COPY B2B_ASR_PACK /opt/B2B_ASR_PACK
+
+
+# Local Icefall Lite Training Code
+# Original Icefall at /opt/icefall remains unchanged.
+COPY icefall-lite /workspace/icefall-lite
+
+
+# ============================================================
+# 11. Environment Variables
+# ============================================================
+
+ENV ICEFALL_HOME=/opt/icefall \
+    LHOTSE_HOME=/opt/lhotse \
+    PYTHONPATH=/opt/icefall:/workspace/icefall-lite:/opt/lhotse
+
+
+# ============================================================
+# 12. Final Environment Validation
+# ============================================================
+
+RUN python - <<'PY'
+from importlib.metadata import version
+from pathlib import Path
+import sys
+import torch
+import torchaudio
+import numpy
+
+print("\n========== ENVIRONMENT ==========")
+
+print("Python:", sys.version)
+print("Python Executable:", sys.executable)
+print("Torch:", version("torch"))
+print("Torch CUDA:", torch.version.cuda)
+print("TorchAudio:", version("torchaudio"))
+print("cuDNN:", torch.backends.cudnn.version())
+print("k2:", version("k2"))
+print("kaldifeat:", version("kaldifeat"))
+print("Lhotse:", version("lhotse"))
+print("NumPy:", numpy.__version__)
+
+print("\n========== VALIDATION ==========")
+
+assert sys.version_info[:2] == (3, 10)
+assert "/opt/venv/" in sys.executable
+
+assert torch.__version__.startswith("2.4.0")
+assert torch.version.cuda == "12.1"
+assert torch.backends.cudnn.version() >= 90000
+
+assert torchaudio.__version__.startswith("2.4.0")
+assert numpy.__version__ == "1.26.4"
+
+assert Path("/opt/icefall/icefall/__init__.py").exists()
+assert Path("/opt/lhotse").is_dir()
+assert Path("/workspace/icefall-lite").is_dir()
+
+assert Path("/opt/spacing").is_dir()
+assert Path("/opt/language").is_dir()
+assert Path("/opt/src").is_dir()
+assert Path("/opt/toss").is_dir()
+assert Path("/opt/B2B_ASR_PACK").is_dir()
+assert Path("/workspace/speech.dev").exists()
+
+print("Python 3.10: OK")
+print("PyTorch / CUDA / cuDNN: OK")
+print("k2 / kaldifeat: OK")
+print("Lhotse: OK")
+print("NumPy: OK")
+print("Original Icefall: OK")
+print("Icefall Lite: OK")
+print("Local Projects: OK")
+print("\nBuild validation: SUCCESS")
+PY
+
+
+# ============================================================
+# 13. Workspace
+# ============================================================
+
+WORKDIR /workspace
+
+# No automatic training execution
+CMD ["/bin/bash"]
